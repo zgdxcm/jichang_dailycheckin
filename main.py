@@ -1,62 +1,137 @@
-import requests, json, re, os
+import requests
+import os
+from datetime import datetime, timezone, timedelta
 
-session = requests.session()
-# 配置用户名（一般是邮箱）
-# email = os.environ.get('EMAIL')
-# 配置用户名对应的密码 和上面的email对应上
-# passwd = os.environ.get('PASSWD')
-# 从设置的环境变量中的Variables多个邮箱和密码 ,分割
+# 多账号配置，使用英文逗号分隔
 emails = os.environ.get('EMAIL', '').split(',')
 passwords = os.environ.get('PASSWD', '').split(',')
 
-# server酱
-SCKEY = os.environ.get('SCKEY')
-# PUSHPLUS
-Token = os.environ.get('TOKEN')
-def push(content):
-    if SCKEY != '1':
-        url = "https://sctapi.ftqq.com/{}.send?title={}&desp={}".format(SCKEY, 'ikuuu签到', content)
-        requests.post(url)
-        print('推送完成')
-    elif Token != '1':
-        headers = {'Content-Type': 'application/json'}
-        json = {"token": Token, 'title': 'ikuuu签到', 'content': content, "template": "json"}
-        resp = requests.post(f'http://www.pushplus.plus/send', json=json, headers=headers).json()
-        print('push+推送成功' if resp['code'] == 200 else 'push+推送失败')
-    else:
-        print('未使用消息推送推送！')
+# Telegram 配置
+TG_BOT_TOKEN = os.environ.get('TG_BOT_TOKEN', '')
+TG_CHAT_ID = os.environ.get('TG_CHAT_ID', '')
 
-# 会不定时更新域名，记得Sync fork
-
-login_url = 'https://ikuuu.one/auth/login'
-check_url = 'https://ikuuu.one/user/checkin'
-info_url = 'https://ikuuu.one/user/profile'
+# 签到网站
+BASE_URL = 'https://ikuuu.one'
+login_url = BASE_URL + '/auth/login'
+check_url = BASE_URL + '/user/checkin'
 
 header = {
-        'origin': 'https://ikuuu.one',
-        'user-agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36'
+    'origin': BASE_URL,
+    'user-agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Chrome/109.0.0.0 Safari/537.36'
+    )
 }
 
-for email, passwd in zip(emails, passwords):
-    session = requests.session()
+
+# Telegram 消息推送
+def push(content):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print('未配置 Telegram 推送参数')
+        return
+
+    url = f'https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage'
+
     data = {
-        'email': email,
-        'passwd': passwd
+        'chat_id': TG_CHAT_ID,
+        'text': content
     }
+
     try:
-        print(f'[{email}] 进行登录...')
-        response = json.loads(session.post(url=login_url,headers=header,data=data).text)
-        print(response['msg'])
-        # 获取账号名称
-        # info_html = session.get(url=info_url,headers=header).text
-        # info = "".join(re.findall('<span class="user-name text-bold-600">(.*?)</span>', info_html, re.S))
-        # 进行签到
-        result = json.loads(session.post(url=check_url,headers=header).text)
-        print(result['msg'])
-        content = result['msg']
-        # 进行推送
-        push(content)
-    except:
-        content = '签到失败'
-        print(content)
-        push(content)
+        resp = requests.post(url, json=data, timeout=20)
+        if resp.ok and resp.json().get('ok'):
+            print('Telegram 推送成功')
+        else:
+            print('Telegram 推送失败')
+    except requests.RequestException:
+        print('Telegram 推送网络异常')
+
+
+# 北京时间
+now = datetime.now(
+    timezone(timedelta(hours=8))
+).strftime('%Y-%m-%d %H:%M:%S')
+
+# 检查账号配置
+if len(emails) != len(passwords) or not all(emails) or not all(passwords):
+    raise SystemExit('EMAIL 和 PASSWD 配置错误')
+
+results = []
+success = 0
+failed = 0
+
+# 多账号签到
+for index, (email, passwd) in enumerate(
+    zip(emails, passwords), start=1
+):
+    session = requests.Session()
+
+    data = {
+        'email': email.strip(),
+        'passwd': passwd.strip()
+    }
+
+    try:
+        print(f'账号 {index} 开始登录...')
+
+        response = session.post(
+            url=login_url,
+            headers=header,
+            data=data,
+            timeout=30
+        )
+        response.raise_for_status()
+        login_result = response.json()
+
+        print(login_result.get('msg', '未知登录结果'))
+
+        if str(login_result.get('ret')) != '1':
+            raise ValueError('登录失败')
+
+        response = session.post(
+            url=check_url,
+            headers=header,
+            timeout=30
+        )
+        response.raise_for_status()
+        result = response.json()
+
+        msg = result.get('msg', '未知签到结果')
+        print(msg)
+
+        if str(result.get('ret')) == '1':
+            success += 1
+            results.append(
+                f'✅ 账号 {index}\n{email}\n{msg}'
+            )
+        else:
+            failed += 1
+            results.append(
+                f'⚠️ 账号 {index}\n{email}\n{msg}'
+            )
+
+    except Exception:
+        failed += 1
+        results.append(
+            f'❌ 账号 {index}\n{email}\n签到或登录异常'
+        )
+
+    finally:
+        session.close()
+
+# 汇总 Telegram 消息
+content = (
+    '🚀 iKuuu 自动签到\n'
+    '━━━━━━━━━━━━━━\n'
+    f'📅 时间：{now}\n'
+    f'👤 账号数量：{len(emails)}\n'
+    f'✅ 成功：{success}\n'
+    f'❌ 未成功：{failed}\n'
+    '━━━━━━━━━━━━━━\n\n'
+    + '\n\n'.join(results)
+    + '\n\n━━━━━━━━━━━━━━\n'
+    '🤖 GitHub Actions 自动执行'
+)
+
+push(content)
